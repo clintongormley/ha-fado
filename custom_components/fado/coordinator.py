@@ -1095,6 +1095,22 @@ class FadeCoordinator:
             await self.store.async_save(self.data)
             _LOGGER.info("%s: Removed persistent data for deleted entity", entity_id)
 
+    async def rename_entity(self, old_entity_id: str, new_entity_id: str) -> None:
+        """Migrate stored configuration and clean up runtime state on entity rename."""
+        if old_entity_id == new_entity_id:
+            return
+
+        entity = self._entities.pop(old_entity_id, None)
+        if entity is not None:
+            await entity.cleanup()
+
+        self._autoconfiguring_lights.discard(old_entity_id)
+
+        if old_entity_id in self.data:
+            self.data[new_entity_id] = self.data.pop(old_entity_id)
+            await self.store.async_save(self.data)
+            _LOGGER.info("%s: Migrated persistent data to %s", old_entity_id, new_entity_id)
+
     async def shutdown(self) -> None:
         """Shut down all active fades, autoconfigure tasks, and clean up state."""
         # Cancel autoconfigure tasks
