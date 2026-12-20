@@ -18,6 +18,11 @@ native transitions, and minimum real brightness for each light.
 | [**Global min delay**](#global-minimum-delay)     | Absolute minimum delay (ms) for all lights. Per-light min delay cannot be lower | `100`            | `50` - `2000`          |
 | [**Download diagnostics**](#download-diagnostics) | Download diagnostic data for debugging                                          | —                | —                      |
 
+Fado stores the per-light settings under each light's entity ID. If you rename a
+light (change its entity ID), its settings and original brightness move with it,
+and a fade or autoconfigure running on the light stops. If you delete a light,
+Fado deletes its settings.
+
 ### Minimum delay
 
 Autoconfiguration measures how long it takes for a light to apply changes to
