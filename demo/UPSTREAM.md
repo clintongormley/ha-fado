@@ -30,7 +30,8 @@ vite.pages.config.ts`, whose entry chain is `github-pages/index.html` →
 1. `package.json` trimmed from 20 dependencies to 11 (dropped `next`,
    `drizzle-*`, `@cloudflare/vite-plugin`, `@vitejs/plugin-rsc`,
    `react-server-dom-webpack`, `vinext`, `wrangler`, `eslint*`); `dev` replaced
-   by `dev:pages`.
+   by `dev:pages`; `vite` raised from upstream's 8.0.13 to 8.4.4 for security
+   fixes, so do not lower it when re-syncing.
 2. `tsconfig.json` stripped of the `next` TS plugin, the `.next` type
    includes, and the `@/*` path alias (unused here, and with no matching
    `resolve.alias` in `vite.pages.config.ts` it would type-check but not bundle).
