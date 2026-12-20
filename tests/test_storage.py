@@ -57,6 +57,35 @@ class TestGetLightConfig:
         assert config == {}
 
 
+class TestRenameEntity:
+    """Test rename_entity storage migration."""
+
+    async def test_rename_moves_exclusion_calibration_and_orig_brightness(
+        self, hass_with_storage: HomeAssistant
+    ) -> None:
+        """Renaming an entity moves its stored settings to the new entity ID."""
+        coordinator: FadeCoordinator = hass_with_storage.data[DOMAIN]
+        coordinator.data["light.before"] = {
+            "min_delay_ms": 300,
+            "min_brightness": 12,
+            "native_transitions": True,
+            "exclude": True,
+            "orig_brightness": 180,
+        }
+
+        await coordinator.rename_entity("light.before", "light.after")
+
+        assert "light.before" not in coordinator.data
+        assert coordinator.data["light.after"] == {
+            "min_delay_ms": 300,
+            "min_brightness": 12,
+            "native_transitions": True,
+            "exclude": True,
+            "orig_brightness": 180,
+        }
+        coordinator.store.async_save.assert_awaited_once()  # type: ignore[union-attr]
+
+
 class TestGetOrigBrightness:
     """Test get_orig_brightness with new storage structure."""
 

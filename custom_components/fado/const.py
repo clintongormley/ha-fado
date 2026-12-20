@@ -108,6 +108,7 @@ NATIVE_TRANSITION_MS = 10  # Transition time added to turn_on for native_transit
 # Autoconfigure feature settings (for measuring optimal min_delay_ms)
 AUTOCONFIGURE_ITERATIONS = 10  # Number of times to test each light
 AUTOCONFIGURE_TIMEOUT_S = 5  # Timeout for each state change wait (seconds)
+RENAME_TIMEOUT_S = 10  # How long a renamed light may take to come back (seconds)
 AUTOCONFIGURE_MAX_PARALLEL = 5  # Maximum lights to test in parallel
 
 # Valid easing curve names for the fade_lights service

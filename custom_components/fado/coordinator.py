@@ -10,6 +10,7 @@ import asyncio
 import logging
 import time
 from collections.abc import Set as AbstractSet
+from dataclasses import dataclass
 from typing import Any
 
 from homeassistant.components.light import (
@@ -56,6 +57,29 @@ from .ha_compat import extract_excluded_entity_ids, extract_referenced_entity_id
 _LOGGER = logging.getLogger(__name__)
 
 
+@dataclass(eq=False)
+class AutoconfigureRun:
+    """One autoconfigure of one light.
+
+    Attributes:
+        entity_id: The light's current entity ID, or None once it is deleted.
+        task: The measuring, without the final save and restore.
+        stopped: True once the light has been renamed or deleted.
+        restoring: True while the light is being put back as it was.
+    """
+
+    entity_id: str | None
+    task: asyncio.Task[dict[str, Any]] | None = None
+    stopped: bool = False
+    restoring: bool = False
+
+    def stop(self) -> None:
+        """Stop measuring."""
+        self.stopped = True
+        if self.task is not None:
+            self.task.cancel()
+
+
 # =============================================================================
 # FadeCoordinator
 # =============================================================================
@@ -83,7 +107,7 @@ class FadeCoordinator:
         self.data: dict[str, Any] = {}
         self.min_step_delay_ms = min_step_delay_ms
         self._entities: dict[str, EntityFadeState] = {}
-        self._autoconfiguring_lights: set[str] = set()
+        self._autoconfiguring_lights: dict[str, AutoconfigureRun] = {}
         self._autoconfigure_tasks: set[asyncio.Task[None]] = set()
 
     async def async_load(self) -> None:
@@ -228,7 +252,7 @@ class FadeCoordinator:
         for eid in result:
             if self.get_light_config(eid).get("exclude", False):
                 _LOGGER.debug("%s: Excluded from fade", eid)
-            elif eid in self._autoconfiguring_lights:
+            elif self.is_autoconfiguring(eid):
                 _LOGGER.debug("%s: Excluded from fade (autoconfiguring)", eid)
             else:
                 final_result.append(eid)
@@ -294,7 +318,7 @@ class FadeCoordinator:
         entity_id = new_state.entity_id
         if self.get_light_config(entity_id).get("exclude", False):
             return False
-        return entity_id not in self._autoconfiguring_lights
+        return not self.is_autoconfiguring(entity_id)
 
     # --------------------------------------------------------------------- #
     # Fade execution
@@ -1044,17 +1068,29 @@ class FadeCoordinator:
     # Autoconfigure task tracking
     # --------------------------------------------------------------------- #
 
-    def add_autoconfiguring_light(self, entity_id: str) -> None:
+    def add_autoconfiguring_light(self, entity_id: str) -> AutoconfigureRun:
         """Mark a light as currently being autoconfigured (in-memory only)."""
-        self._autoconfiguring_lights.add(entity_id)
+        run = AutoconfigureRun(entity_id)
+        self._autoconfiguring_lights[entity_id] = run
+        return run
 
-    def remove_autoconfiguring_light(self, entity_id: str) -> None:
-        """Remove a light from the autoconfiguring set."""
-        self._autoconfiguring_lights.discard(entity_id)
+    def remove_autoconfiguring_light(self, run: AutoconfigureRun) -> None:
+        """Forget a finished run, leaving any other run under the same entity ID."""
+        if run.entity_id and self._autoconfiguring_lights.get(run.entity_id) is run:
+            del self._autoconfiguring_lights[run.entity_id]
+
+    def has_autoconfigure_run(self, entity_id: str) -> bool:
+        """Check if a light has an unfinished run, including one that is restoring it."""
+        return entity_id in self._autoconfiguring_lights
 
     def is_autoconfiguring(self, entity_id: str) -> bool:
-        """Check if a light is currently being autoconfigured."""
-        return entity_id in self._autoconfiguring_lights
+        """Check if a light's state changes come from autoconfigure's tests.
+
+        False while the light is being restored: those changes have to be tracked, or
+        the next turn-on is compared with the brightness from before the tests.
+        """
+        run = self._autoconfiguring_lights.get(entity_id)
+        return run is not None and not run.restoring
 
     def register_autoconfigure_task(self, task: asyncio.Task[None]) -> None:
         """Register an autoconfigure task for lifecycle tracking."""
@@ -1064,6 +1100,19 @@ class FadeCoordinator:
     # --------------------------------------------------------------------- #
     # Cleanup
     # --------------------------------------------------------------------- #
+
+    def _forget_light(self, entity_id: str) -> tuple[EntityFadeState | None, bool]:
+        """Drop all that is kept under an entity ID and stop its autoconfigure.
+
+        Returns its fade state, which the caller must clean up, and whether it had stored
+        data. Call this before the first await: another light can take the ID after that.
+        """
+        run = self._autoconfiguring_lights.pop(entity_id, None)
+        if run is not None:
+            run.stop()
+            run.entity_id = None
+        had_data = self.data.pop(entity_id, None) is not None
+        return self._entities.pop(entity_id, None), had_data
 
     async def cleanup_entity(self, entity_id: str) -> None:
         """Clean up all data associated with a deleted entity.
@@ -1075,25 +1124,51 @@ class FadeCoordinator:
         - Completion conditions
         - Intended state queues for brightness restoration
         - Restore tasks
-        - Testing lights set (autoconfigure)
+        - Running autoconfigure
         - Persistent storage data
         """
         _LOGGER.debug("%s: Cleaning up data for deleted entity", entity_id)
 
-        entity = self._entities.get(entity_id)
+        entity, had_data = self._forget_light(entity_id)
         if entity is not None:
             await entity.cleanup()
 
-        # Remove entity from tracking
-        self._entities.pop(entity_id, None)
-        self._autoconfiguring_lights.discard(entity_id)
-
-        # Remove from persistent storage
-        if entity_id in self.data:
-            del self.data[entity_id]
-            # Save updated storage
+        if had_data:
             await self.store.async_save(self.data)
             _LOGGER.info("%s: Removed persistent data for deleted entity", entity_id)
+
+    async def rename_entity(self, old_entity_id: str, new_entity_id: str) -> None:
+        """Move a light's settings and turn-off brightness to its new entity ID.
+
+        Stops its fade or autoconfigure.
+        """
+        # Move everything before the first await: another rename involving either ID can
+        # be handled while we wait for a fade to stop.
+        leftover_entity, had_leftover_data = self._forget_light(new_entity_id)
+
+        config = self.data.pop(old_entity_id, None)
+        if config is not None:
+            self.data[new_entity_id] = config
+
+        run = self._autoconfiguring_lights.pop(old_entity_id, None)
+        if run is not None:
+            run.stop()
+            run.entity_id = new_entity_id
+            self._autoconfiguring_lights[new_entity_id] = run
+
+        entity = self._entities.pop(old_entity_id, None)
+        if entity is not None and entity.previous_brightness is not None:
+            new_entity = self.get_or_create_entity(new_entity_id)
+            new_entity.previous_brightness = entity.previous_brightness
+
+        for stale_entity in (entity, leftover_entity):
+            if stale_entity is not None:
+                await stale_entity.cleanup()
+
+        if config is not None or had_leftover_data:
+            await self.store.async_save(self.data)
+        if config is not None:
+            _LOGGER.info("%s: Migrated persistent data to %s", old_entity_id, new_entity_id)
 
     async def shutdown(self) -> None:
         """Shut down all active fades, autoconfigure tasks, and clean up state."""

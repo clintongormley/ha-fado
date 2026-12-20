@@ -8,6 +8,18 @@ project adheres to [Semantic Versioning](https://semver.org/). Entries marked
 
 ## [Unreleased]
 
+### Fixed
+
+- Renaming a light (changing its entity ID) no longer loses its Fado settings.
+  Its exclusion, calibration and original brightness now move to the new entity
+  ID. A fade or an autoconfigure that is running on the light stops when you
+  rename it.
+- Starting an autoconfigure on a light that is already being autoconfigured now
+  reports an error instead of running two at once.
+- Deleting a light while it is fading or being autoconfigured no longer leaves
+  settings behind, or changes the settings or brightness of another light that
+  takes over its entity ID.
+
 ## [2.3.0] - 2026-11-05
 
 ### Added

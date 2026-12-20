@@ -1458,7 +1458,7 @@ class TestAutoconfigueCancellation:
         assert entity_id in targets
 
         # Mark as autoconfiguring
-        coordinator.add_autoconfiguring_light(entity_id)
+        run = coordinator.add_autoconfiguring_light(entity_id)
         targets = coordinator._resolve_fade_targets(
             MagicMock(data={ATTR_ENTITY_ID: entity_id}),
             FadeParams(brightness_pct=50),
@@ -1466,7 +1466,7 @@ class TestAutoconfigueCancellation:
         assert entity_id not in targets
 
         # Remove from autoconfiguring
-        coordinator.remove_autoconfiguring_light(entity_id)
+        coordinator.remove_autoconfiguring_light(run)
         targets = coordinator._resolve_fade_targets(
             MagicMock(data={ATTR_ENTITY_ID: entity_id}),
             FadeParams(brightness_pct=50),

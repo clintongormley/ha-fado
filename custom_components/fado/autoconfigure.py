@@ -27,8 +27,9 @@ from .const import (
     DEFAULT_MIN_STEP_DELAY_MS,
     DOMAIN,
     NATIVE_TRANSITION_MS,
+    RENAME_TIMEOUT_S,
 )
-from .coordinator import FadeCoordinator
+from .coordinator import AutoconfigureRun, FadeCoordinator
 from .websocket_api import async_save_light_config
 
 _LOGGER = logging.getLogger(__name__)
@@ -86,8 +87,10 @@ async def async_autoconfigure_light(
     2. Runs native transitions test
     3. Runs min brightness test
     4. Runs delay test (with transitions if supported)
-    5. Restores original state
-    6. Saves results to storage
+    5. Saves results to storage
+    6. Restores original state
+
+    Stops without saving if the light is renamed or deleted while it runs.
 
     Args:
         hass: Home Assistant instance
@@ -100,9 +103,13 @@ async def async_autoconfigure_light(
             "min_delay_ms": int (or None if error),
             "min_brightness": int (or None if error),
             "native_transitions": bool (or None if error),
-            "error": str (only if all tests failed or cancelled),
+            "error": str (only if the tests failed, were cancelled or could not start),
         }
     """
+    coordinator: FadeCoordinator = hass.data[DOMAIN]
+    if coordinator.has_autoconfigure_run(entity_id):
+        return {"entity_id": entity_id, "error": "Already being autoconfigured"}
+
     # Capture original state
     original_state = hass.states.get(entity_id)
     if original_state is None:
@@ -111,84 +118,126 @@ async def async_autoconfigure_light(
     original_on = original_state.state == STATE_ON
     original_brightness = original_state.attributes.get(ATTR_BRIGHTNESS)
 
-    result: dict[str, Any] = {"entity_id": entity_id}
-
-    def _is_cancelled() -> bool:
-        return cancel_event is not None and cancel_event.is_set()
+    result: dict[str, Any] = {}
 
     # Mark light as autoconfiguring (in-memory only, not persisted to storage)
-    coordinator: FadeCoordinator = hass.data[DOMAIN]
-    light_config = coordinator.get_or_create_light_config(entity_id)
-    coordinator.add_autoconfiguring_light(entity_id)
+    run = coordinator.add_autoconfiguring_light(entity_id)
 
     try:
-        dimmable = _is_dimmable(hass, entity_id)
+        # A task of its own, so that a rename or delete can stop it at any point.
+        # Not started eagerly: run.task has to be set by the time it runs.
+        run.task = hass.async_create_task(
+            _async_measure(hass, entity_id, cancel_event),
+            f"fado_autoconfigure_measure_{entity_id}",
+            eager_start=False,
+        )
+        try:
+            result = await run.task
+        except asyncio.CancelledError:
+            # Shutdown cancels this task too; a rename or delete only the measuring
+            this_task = asyncio.current_task()
+            if not run.stopped or (this_task and this_task.cancelling()):
+                raise
 
-        if dimmable:
-            # Run native transitions test (skip if user disabled)
-            stored_native = light_config.get("native_transitions")
-            if stored_native == "disable":
-                result["native_transitions"] = "disable"
-            else:
-                transition_result = await _async_test_native_transitions(
-                    hass, entity_id, cancel_event=cancel_event
-                )
-                if "error" not in transition_result:
-                    result["native_transitions"] = transition_result["supports_native_transitions"]
-
-            if _is_cancelled():
-                return {"entity_id": entity_id, "error": "Cancelled"}
-
-            # Run min brightness test
-            min_brightness_result = await _async_test_min_brightness(
-                hass, entity_id, cancel_event=cancel_event
-            )
-            if "error" not in min_brightness_result:
-                result["min_brightness"] = min_brightness_result["min_brightness"]
-
-            if _is_cancelled():
-                return {"entity_id": entity_id, "error": "Cancelled"}
-
-            # Run delay test with native transitions enabled if supported
-            use_transitions = result.get("native_transitions") is True
-            delay_result = await _async_test_light_delay(
-                hass,
-                entity_id,
-                use_native_transitions=use_transitions,
-                cancel_event=cancel_event,
-            )
-        else:
-            # On/off-only lights: skip brightness and transition tests
-            result["native_transitions"] = False
-            result["min_brightness"] = 1
-            delay_result = await _async_test_onoff_delay(hass, entity_id, cancel_event=cancel_event)
-
-        if _is_cancelled():
+        # No await between this check and the save, or a rename could slip in
+        if run.stopped or _is_cancelled(cancel_event):
             return {"entity_id": entity_id, "error": "Cancelled"}
 
-        if "error" in delay_result:
-            result["error"] = delay_result["error"]
-        else:
-            result["min_delay_ms"] = delay_result["min_delay_ms"]
-
-        # Save results to storage
-        if "min_delay_ms" in result:
-            await async_save_light_config(hass, entity_id, min_delay_ms=result["min_delay_ms"])
-        if "native_transitions" in result:
-            await async_save_light_config(
-                hass, entity_id, native_transitions=result["native_transitions"]
-            )
-        if "min_brightness" in result:
-            await async_save_light_config(hass, entity_id, min_brightness=result["min_brightness"])
+        # Save all results in one call, so a rename can't land between them
+        await async_save_light_config(
+            hass,
+            entity_id,
+            min_delay_ms=result.get("min_delay_ms"),
+            native_transitions=result.get("native_transitions"),
+            min_brightness=result.get("min_brightness"),
+        )
 
     finally:
-        # In-memory cleanup (synchronous, always succeeds even during shutdown)
-        coordinator.remove_autoconfiguring_light(entity_id)
         # Best-effort restore of original state (may fail during shutdown)
         with contextlib.suppress(Exception, asyncio.CancelledError):
-            await _async_restore_light_state(hass, entity_id, original_on, original_brightness)
+            await _async_wait_until_present(hass, run)
+            if run.entity_id is not None:
+                run.restoring = True
+                await _async_restore_light_state(
+                    hass, run.entity_id, original_on, original_brightness
+                )
+        coordinator.remove_autoconfiguring_light(run)
 
     return result
+
+
+def _is_cancelled(cancel_event: asyncio.Event | None) -> bool:
+    """Check if the user cancelled."""
+    return cancel_event is not None and cancel_event.is_set()
+
+
+async def _async_measure(
+    hass: HomeAssistant, entity_id: str, cancel_event: asyncio.Event | None
+) -> dict[str, Any]:
+    """Run the tests that suit the light.
+
+    Internal function - does not capture/restore state or save to storage.
+    The results are incomplete if cancel_event is set.
+    """
+    coordinator: FadeCoordinator = hass.data[DOMAIN]
+    result: dict[str, Any] = {"entity_id": entity_id}
+
+    if _is_dimmable(hass, entity_id):
+        # Run native transitions test (skip if user disabled)
+        stored_native = coordinator.get_light_config(entity_id).get("native_transitions")
+        if stored_native == "disable":
+            result["native_transitions"] = "disable"
+        else:
+            transition_result = await _async_test_native_transitions(
+                hass, entity_id, cancel_event=cancel_event
+            )
+            if "error" not in transition_result:
+                result["native_transitions"] = transition_result["supports_native_transitions"]
+
+        if _is_cancelled(cancel_event):
+            return result
+
+        # Run min brightness test
+        min_brightness_result = await _async_test_min_brightness(
+            hass, entity_id, cancel_event=cancel_event
+        )
+        if "error" not in min_brightness_result:
+            result["min_brightness"] = min_brightness_result["min_brightness"]
+
+        if _is_cancelled(cancel_event):
+            return result
+
+        # Run delay test with native transitions enabled if supported
+        use_transitions = result.get("native_transitions") is True
+        delay_result = await _async_test_light_delay(
+            hass,
+            entity_id,
+            use_native_transitions=use_transitions,
+            cancel_event=cancel_event,
+        )
+    else:
+        # On/off-only lights: skip brightness and transition tests
+        result["native_transitions"] = False
+        result["min_brightness"] = 1
+        delay_result = await _async_test_onoff_delay(hass, entity_id, cancel_event=cancel_event)
+
+    if "error" in delay_result:
+        result["error"] = delay_result["error"]
+    else:
+        result["min_delay_ms"] = delay_result["min_delay_ms"]
+
+    return result
+
+
+async def _async_wait_until_present(hass: HomeAssistant, run: AutoconfigureRun) -> None:
+    """Wait for a light that Home Assistant is still moving to its new entity ID.
+
+    Until then it has no state and ignores service calls.
+    """
+    with contextlib.suppress(TimeoutError):
+        async with asyncio.timeout(RENAME_TIMEOUT_S):
+            while run.entity_id is not None and hass.states.get(run.entity_id) is None:
+                await asyncio.sleep(0.1)
 
 
 async def _async_restore_light_state(

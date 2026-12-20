@@ -234,7 +234,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     )
     entry.async_on_unload(tracker.async_remove)
 
-    # Listen for entity registry changes to clean up deleted entities and check for new ones
+    # Listen for entity registry changes: clean up deleted lights, move the settings of
+    # renamed ones, and check for new ones
     async def handle_entity_registry_updated(
         event: Event[er.EventEntityRegistryUpdatedData],
     ) -> None:
@@ -254,10 +255,16 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             await _notify_unconfigured_lights(hass)
             hass.bus.async_fire(EVENT_CONFIG_UPDATED)
         elif action == "update":
-            # Check if light was re-enabled (disabled_by changed)
             changes = event.data.get("changes", {})
+            if "entity_id" in changes:
+                old_entity_id = event.data["old_entity_id"]  # pyright: ignore[reportGeneralTypeIssues]
+                await coordinator.rename_entity(old_entity_id, entity_id)
+            # A rename alone needs no unconfigured-lights check: it doesn't change which
+            # lights are configured, and the light may have no state under its new ID yet,
+            # which would make the check skip it and clear the issue.
             if "disabled_by" in changes:
                 await _notify_unconfigured_lights(hass)
+            if "entity_id" in changes or "disabled_by" in changes:
                 hass.bus.async_fire(EVENT_CONFIG_UPDATED)
 
     entry.async_on_unload(
