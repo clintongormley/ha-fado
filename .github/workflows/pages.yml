@@ -38,6 +38,9 @@ on:
       - "scripts/build_site.sh"
       - "CHANGES.md"
       - "tests/frontend/**"
+      - "package.json"
+      - "package-lock.json"
+      - "vitest.config.js"
       - ".github/workflows/pages.yml"
   pull_request:
     branches: [main]
@@ -51,6 +54,9 @@ on:
       - "scripts/build_site.sh"
       - "CHANGES.md"
       - "tests/frontend/**"
+      - "package.json"
+      - "package-lock.json"
+      - "vitest.config.js"
       - ".github/workflows/pages.yml"
   workflow_dispatch:
 
