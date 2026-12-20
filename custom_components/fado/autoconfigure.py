@@ -20,6 +20,7 @@ from homeassistant.const import (
 )
 from homeassistant.core import Event, EventStateChangedData, HomeAssistant, callback
 from homeassistant.exceptions import HomeAssistantError
+from homeassistant.helpers import entity_registry as er
 
 from .const import (
     AUTOCONFIGURE_ITERATIONS,
@@ -113,11 +114,17 @@ async def async_autoconfigure_light(
 
     result: dict[str, Any] = {"entity_id": entity_id}
 
+    coordinator: FadeCoordinator = hass.data[DOMAIN]
+    registry = er.async_get(hass)
+    registry_entry = registry.async_get(entity_id)
+
     def _is_cancelled() -> bool:
+        # The coordinator unmarks a light that is renamed or deleted
+        if not coordinator.is_autoconfiguring(entity_id):
+            return True
         return cancel_event is not None and cancel_event.is_set()
 
     # Mark light as autoconfiguring (in-memory only, not persisted to storage)
-    coordinator: FadeCoordinator = hass.data[DOMAIN]
     light_config = coordinator.get_or_create_light_config(entity_id)
     coordinator.add_autoconfiguring_light(entity_id)
 
@@ -171,22 +178,28 @@ async def async_autoconfigure_light(
         else:
             result["min_delay_ms"] = delay_result["min_delay_ms"]
 
-        # Save results to storage
-        if "min_delay_ms" in result:
-            await async_save_light_config(hass, entity_id, min_delay_ms=result["min_delay_ms"])
-        if "native_transitions" in result:
-            await async_save_light_config(
-                hass, entity_id, native_transitions=result["native_transitions"]
-            )
-        if "min_brightness" in result:
-            await async_save_light_config(hass, entity_id, min_brightness=result["min_brightness"])
+        # Save all results in one call, so a rename can't land between them
+        await async_save_light_config(
+            hass,
+            entity_id,
+            min_delay_ms=result.get("min_delay_ms"),
+            native_transitions=result.get("native_transitions"),
+            min_brightness=result.get("min_brightness"),
+        )
 
     finally:
         # In-memory cleanup (synchronous, always succeeds even during shutdown)
         coordinator.remove_autoconfiguring_light(entity_id)
         # Best-effort restore of original state (may fail during shutdown)
         with contextlib.suppress(Exception, asyncio.CancelledError):
-            await _async_restore_light_state(hass, entity_id, original_on, original_brightness)
+            # The light may have been renamed since we started
+            current = registry_entry and registry.entities.get_entry(registry_entry.id)
+            await _async_restore_light_state(
+                hass,
+                current.entity_id if current else entity_id,
+                original_on,
+                original_brightness,
+            )
 
     return result
 

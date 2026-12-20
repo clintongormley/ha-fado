@@ -83,7 +83,7 @@ class TestRenameEntity:
             "exclude": True,
             "orig_brightness": 180,
         }
-        coordinator.store.async_save.assert_awaited_once()
+        coordinator.store.async_save.assert_awaited_once()  # type: ignore[union-attr]
 
 
 class TestGetOrigBrightness:

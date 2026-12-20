@@ -259,7 +259,9 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                 old_entity_id = event.data.get("old_entity_id") or changes.get("entity_id")
                 if old_entity_id and old_entity_id != entity_id:
                     await coordinator.rename_entity(old_entity_id, entity_id)
-                await _notify_unconfigured_lights(hass)
+                # No unconfigured-lights check: a rename doesn't change which lights are
+                # configured, and the light may have no state under its new ID yet, which
+                # would make the check skip it and clear the issue.
                 hass.bus.async_fire(EVENT_CONFIG_UPDATED)
             elif "disabled_by" in changes:
                 await _notify_unconfigured_lights(hass)

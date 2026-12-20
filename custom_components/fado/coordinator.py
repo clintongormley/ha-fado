@@ -1100,14 +1100,23 @@ class FadeCoordinator:
         if old_entity_id == new_entity_id:
             return
 
-        entity = self._entities.pop(old_entity_id, None)
-        if entity is not None:
-            await entity.cleanup()
+        # Move everything before the first await: another rename involving either ID can
+        # be handled while we wait for a fade to stop.
+        config = self.data.pop(old_entity_id, None)
+        if config is not None:
+            self.data[new_entity_id] = config
 
+        # Stops a running autoconfigure, which checks that its light is still marked
         self._autoconfiguring_lights.discard(old_entity_id)
 
-        if old_entity_id in self.data:
-            self.data[new_entity_id] = self.data.pop(old_entity_id)
+        entity = self._entities.pop(old_entity_id, None)
+        if entity is not None:
+            if entity.previous_brightness is not None:
+                new_entity = self.get_or_create_entity(new_entity_id)
+                new_entity.previous_brightness = entity.previous_brightness
+            await entity.cleanup()
+
+        if config is not None:
             await self.store.async_save(self.data)
             _LOGGER.info("%s: Migrated persistent data to %s", old_entity_id, new_entity_id)
 
